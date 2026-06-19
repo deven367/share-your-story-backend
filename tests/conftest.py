@@ -1,12 +1,12 @@
 """Shared fixtures for backend tests."""
 
-import tempfile
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 import storyteller.db as db
-from server import app as flask_app
+from server import app
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +20,6 @@ def tmp_db(monkeypatch, tmp_path):
 
 @pytest.fixture()
 def client():
-    """Flask test client wired to the temporary DB."""
-    flask_app.config["TESTING"] = True
-    with flask_app.test_client() as c:
+    """FastAPI test client wired to the temporary DB."""
+    with TestClient(app) as c:
         yield c

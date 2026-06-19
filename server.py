@@ -1,26 +1,19 @@
-"""Share Your Story - Flask server with REST API."""
+"""Share Your Story - FastAPI server with REST API."""
 
 import logging
 import os
-import sys
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
-
-# Ensure the backend directory is on sys.path so 'storyteller' is importable
-# (needed for Vercel where the working directory may not be backend/)
-# sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from flask import Flask, jsonify, request, Response
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 
 from storyteller import db
 from storyteller import conversation
 from storyteller import tts
 from storyteller import share as share_module
 
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25 MB upload limit
-db.init_db()
+logger = logging.getLogger(__name__)
 
 # Load .env file from project root (no dependencies needed)
 _env_path = Path(__file__).resolve().parent.parent / ".env"
@@ -53,217 +46,219 @@ if _env_path.exists():
         os.environ.setdefault(key, value)
 
 
-def _is_allowed_origin(origin: str) -> bool:
-    allowed_origins = [
+app = FastAPI(title="Share Your Story API")
+db.init_db()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
         "https://deven367.github.io",
         "http://localhost:5173",
         "http://localhost:5050",
-    ]
-    if origin in allowed_origins:
-        return True
-    if origin.endswith(".vercel.app") and ("deven367" in origin or "claude-hack" in origin):
-        return True
-    return False
+    ],
+    allow_origin_regex=r"https://.*?(deven367|claude-hack).*?\.vercel\.app",
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
+    max_age=86400,
+)
 
 
-@app.before_request
-def handle_preflight():
-    """Handle CORS preflight requests before any route logic."""
-    if request.method == "OPTIONS":
-        response = Response("", status=204)
-        origin = request.headers.get("Origin", "")
-        if _is_allowed_origin(origin):
-            response.headers["Access-Control-Allow-Origin"] = origin
-            response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-            response.headers["Access-Control-Allow-Methods"] = (
-                "GET, POST, PUT, DELETE, OPTIONS"
-            )
-            response.headers["Access-Control-Max-Age"] = "86400"
-        return response
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """Return errors as {"error": "..."} to match the existing API contract."""
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
 
 
-@app.after_request
-def add_cors_headers(response):
-    origin = request.headers.get("Origin", "")
-    if _is_allowed_origin(origin):
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        response.headers["Access-Control-Allow-Methods"] = (
-            "GET, POST, PUT, DELETE, OPTIONS"
-        )
-    return response
+async def _parse_json(request: Request) -> dict:
+    """Parse JSON body, returning empty dict on failure."""
+    try:
+        return await request.json()
+    except Exception:
+        return {}
 
 
-@app.route("/")
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+
+@app.get("/")
 def index():
-    return jsonify({"name": "Share Your Story API", "status": "ok"})
+    return {"name": "Share Your Story API", "status": "ok"}
 
 
-@app.route("/api/persons", methods=["GET"])
+# ---------------------------------------------------------------------------
+# Persons
+# ---------------------------------------------------------------------------
+
+@app.get("/api/persons")
 def get_persons():
-    persons = db.get_all_persons()
-    return jsonify(persons)
+    return db.get_all_persons()
 
 
-@app.route("/api/persons", methods=["POST"])
-def create_person():
-    data = request.json
+@app.post("/api/persons")
+async def create_person(request: Request):
+    data = await _parse_json(request)
     name = data.get("name", "").strip()
     age_group = data.get("age_group", "")
     if not name:
-        return jsonify({"error": "Name is required"}), 400
+        raise HTTPException(status_code=400, detail="Name is required")
     person_id = db.create_person(name, age_group)
     story_id = db.get_or_create_story(person_id, f"{name}'s Story")
-    return jsonify({"person_id": person_id, "story_id": story_id})
+    return {"person_id": person_id, "story_id": story_id}
 
 
-@app.route("/api/persons/<int:person_id>", methods=["PUT"])
-def update_person(person_id):
-    data = request.json
+@app.put("/api/persons/{person_id}")
+async def update_person(person_id: int, request: Request):
+    data = await _parse_json(request)
     name = data.get("name", "").strip()
     if name:
         db.update_person(person_id, name)
-        # Also update story title
         stories = db.get_stories_for_person(person_id)
         if stories:
             db.update_story(
                 stories[0]["id"], f"{name}'s Story", stories[0].get("content", "")
             )
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-@app.route("/api/responses/<int:story_id>", methods=["GET"])
-def get_responses(story_id):
-    responses = db.get_questionnaire_responses(story_id)
-    return jsonify(responses)
+# ---------------------------------------------------------------------------
+# Questionnaire responses
+# ---------------------------------------------------------------------------
+
+@app.get("/api/responses/{story_id}")
+def get_responses(story_id: int):
+    return db.get_questionnaire_responses(story_id)
 
 
-@app.route("/api/responses", methods=["POST"])
-def save_response():
-    data = request.json
+@app.post("/api/responses")
+async def save_response(request: Request):
+    data = await _parse_json(request)
     story_id = data.get("story_id")
     question = data.get("question", "").strip()
     answer = data.get("answer", "").strip()
     if not story_id or not question:
-        return jsonify({"error": "story_id and question required"}), 400
+        raise HTTPException(status_code=400, detail="story_id and question required")
     db.save_or_update_response(story_id, question, answer)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-@app.route("/api/stories", methods=["GET"])
+# ---------------------------------------------------------------------------
+# Stories
+# ---------------------------------------------------------------------------
+
+@app.get("/api/stories")
 def get_all_stories():
     stories = db.get_all_stories()
     for story in stories:
         story["responses"] = db.get_questionnaire_responses(story["id"])
-    return jsonify(stories)
+    return stories
 
 
-@app.route("/api/stories/<int:story_id>", methods=["GET"])
-def get_story(story_id):
+@app.get("/api/stories/{story_id}")
+def get_story(story_id: int):
     story = db.get_story(story_id)
     if not story:
-        return jsonify({"error": "Story not found"}), 404
+        raise HTTPException(status_code=404, detail="Story not found")
     story["responses"] = db.get_questionnaire_responses(story_id)
-    return jsonify(story)
+    return story
 
 
-@app.route("/api/stories/<int:story_id>", methods=["PUT"])
-def update_story(story_id):
-    data = request.json
+@app.put("/api/stories/{story_id}")
+async def update_story(story_id: int, request: Request):
+    data = await _parse_json(request)
     title = data.get("title", "").strip()
     content = data.get("content", "")
     if not title:
-        return jsonify({"error": "Title is required"}), 400
+        raise HTTPException(status_code=400, detail="Title is required")
     db.update_story(story_id, title, content)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-@app.route("/api/stories/<int:story_id>", methods=["DELETE"])
-def delete_story(story_id):
-    """Delete a story and all its conversations."""
+@app.delete("/api/stories/{story_id}")
+def delete_story(story_id: int):
     db.delete_story(story_id)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-@app.route("/api/conversations/<int:conversation_id>", methods=["PUT"])
-def rename_conversation(conversation_id):
-    data = request.json or {}
+# ---------------------------------------------------------------------------
+# Conversations (rename / delete)
+# ---------------------------------------------------------------------------
+
+@app.put("/api/conversations/{conversation_id}")
+async def rename_conversation(conversation_id: int, request: Request):
+    data = await _parse_json(request)
     title = data.get("title", "").strip()
     if not title:
-        return jsonify({"error": "title is required"}), 400
+        raise HTTPException(status_code=400, detail="title is required")
     db.rename_conversation(conversation_id, title)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-@app.route("/api/conversations/<int:conversation_id>", methods=["DELETE"])
-def delete_conversation(conversation_id):
-    """Delete a single conversation session."""
+@app.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: int):
     db.delete_conversation(conversation_id)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-# --- Custom chapters ---
+# ---------------------------------------------------------------------------
+# Custom chapters
+# ---------------------------------------------------------------------------
+
+@app.get("/api/stories/{story_id}/custom-chapters")
+def get_custom_chapters(story_id: int):
+    return db.get_custom_chapters(story_id)
 
 
-@app.route("/api/stories/<int:story_id>/custom-chapters", methods=["GET"])
-def get_custom_chapters(story_id):
-    chapters = db.get_custom_chapters(story_id)
-    return jsonify(chapters)
-
-
-@app.route("/api/stories/<int:story_id>/custom-chapters", methods=["POST"])
-def create_custom_chapter(story_id):
-    data = request.json or {}
+@app.post("/api/stories/{story_id}/custom-chapters")
+async def create_custom_chapter(story_id: int, request: Request):
+    data = await _parse_json(request)
     title = data.get("title", "New Chapter").strip()
     chapter = db.create_custom_chapter(story_id, title)
-    return jsonify(chapter)
+    return chapter
 
 
-@app.route("/api/custom-chapters/<int:chapter_id>", methods=["PUT"])
-def update_custom_chapter(chapter_id):
-    data = request.json or {}
+@app.put("/api/custom-chapters/{chapter_id}")
+async def update_custom_chapter(chapter_id: int, request: Request):
+    data = await _parse_json(request)
     title = data.get("title", "").strip()
     if not title:
-        return jsonify({"error": "title is required"}), 400
+        raise HTTPException(status_code=400, detail="title is required")
     db.update_custom_chapter(chapter_id, title)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-@app.route("/api/custom-chapters/<int:chapter_id>", methods=["DELETE"])
-def delete_custom_chapter(chapter_id):
+@app.delete("/api/custom-chapters/{chapter_id}")
+def delete_custom_chapter(chapter_id: int):
     db.delete_custom_chapter(chapter_id)
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
-# --- Conversation / Chat endpoints ---
+# ---------------------------------------------------------------------------
+# Conversation / Chat endpoints
+# ---------------------------------------------------------------------------
 
-
-@app.route("/api/chapters", methods=["GET"])
+@app.get("/api/chapters")
 def get_chapters():
-    """Return chapter metadata for all chapters."""
     chapters = []
     for i in range(conversation.get_chapter_count()):
         chapters.append(conversation.get_chapter_info(i))
-    return jsonify(chapters)
+    return chapters
 
 
-@app.route("/api/chat", methods=["POST"])
-def chat():
-    """Send a message in a chapter conversation. Returns AI response."""
-    data = request.json
+@app.post("/api/chat")
+async def chat(request: Request):
+    data = await _parse_json(request)
     story_id = data.get("story_id")
     chapter_index = data.get("chapter_index")
     conversation_id = data.get("conversation_id")
     message = data.get("message", "").strip()
     person_name = data.get("person_name", "Friend")
-    custom_chapter_title = data.get("custom_chapter_title")  # set for freeform stories
-    custom_chapter_id = data.get(
-        "custom_chapter_id"
-    )  # PK of custom_chapters row, if applicable
-    language = data.get("language", "en")  # UI language for multilingual support
+    custom_chapter_title = data.get("custom_chapter_title")
+    custom_chapter_id = data.get("custom_chapter_id")
+    language = data.get("language", "en")
 
     if story_id is None or chapter_index is None:
-        return jsonify({"error": "story_id and chapter_index required"}), 400
+        raise HTTPException(status_code=400, detail="story_id and chapter_index required")
 
     # Load specific conversation or latest for chapter
     conv = None
@@ -272,9 +267,10 @@ def chat():
         if conv and (
             conv["story_id"] != story_id or conv["chapter_index"] != chapter_index
         ):
-            return jsonify(
-                {"error": "conversation does not belong to this story/chapter"}
-            ), 400
+            raise HTTPException(
+                status_code=400,
+                detail="conversation does not belong to this story/chapter",
+            )
     if not conv:
         conv = db.get_conversation(story_id, chapter_index)
 
@@ -296,13 +292,7 @@ def chat():
                 for k, v in sess["extracted_answers"].items():
                     prior_stories.append(v)
 
-    # For guided chapters, treat non-first stories as open-ended
-    # For guided chapters, treat *new* non-first sessions as open-ended
     effective_custom_title = custom_chapter_title
-    # Only infer open-ended/freeform mode when creating a new conversation,
-    # not when resuming an existing one. If there are already prior sessions
-    # for this chapter, use the chapter title as the custom title for the
-    # new session so it is handled as an open-ended retelling.
     if effective_custom_title is None and not conv_id and all_sessions:
         chapter_info = conversation.get_chapter_info(chapter_index)
         if chapter_info:
@@ -328,18 +318,16 @@ def chat():
                 extracted,
                 custom_chapter_id=custom_chapter_id,
             )
-        return jsonify(
-            {
-                "ai_message": opening,
-                "messages": messages,
-                "extracted_answers": extracted,
-                "chapter_info": conversation.get_chapter_info(chapter_index),
-                "conversation_id": conv_id,
-            }
-        )
+        return {
+            "ai_message": opening,
+            "messages": messages,
+            "extracted_answers": extracted,
+            "chapter_info": conversation.get_chapter_info(chapter_index),
+            "conversation_id": conv_id,
+        }
 
     if not message:
-        return jsonify({"error": "message is required"}), 400
+        raise HTTPException(status_code=400, detail="message is required")
 
     # Get AI response
     ai_response, updated_messages = conversation.chat(
@@ -369,23 +357,19 @@ def chat():
             custom_chapter_id=custom_chapter_id,
         )
 
-    return jsonify(
-        {
-            "ai_message": ai_response,
-            "messages": updated_messages,
-            "extracted_answers": extracted,
-            "chapter_info": chapter_info,
-            "conversation_id": conv_id,
-            "status": "in_progress",
-        }
-    )
+    return {
+        "ai_message": ai_response,
+        "messages": updated_messages,
+        "extracted_answers": extracted,
+        "chapter_info": chapter_info,
+        "conversation_id": conv_id,
+        "status": "in_progress",
+    }
 
 
-@app.route("/api/conversations/<int:story_id>/<chapter_index>/new", methods=["POST"])
-def new_conversation_session(story_id, chapter_index):
-    """Start a new conversation session within a chapter."""
-    chapter_index = int(chapter_index)
-    data = request.json or {}
+@app.post("/api/conversations/{story_id}/{chapter_index}/new")
+async def new_conversation_session(story_id: int, chapter_index: int, request: Request):
+    data = await _parse_json(request)
     person_name = data.get("person_name", "Friend")
     custom_chapter_title = data.get("custom_chapter_title")
     custom_chapter_id = data.get("custom_chapter_id")
@@ -417,24 +401,20 @@ def new_conversation_session(story_id, chapter_index):
         story_id, chapter_index, messages, {}, custom_chapter_id=custom_chapter_id
     )
 
-    return jsonify(
-        {
-            "ai_message": opening,
-            "messages": messages,
-            "extracted_answers": {},
-            "chapter_info": conversation.get_chapter_info(chapter_index),
-            "conversation_id": conv_id,
-            "session_number": len(all_sessions) + 1,
-        }
-    )
+    return {
+        "ai_message": opening,
+        "messages": messages,
+        "extracted_answers": {},
+        "chapter_info": conversation.get_chapter_info(chapter_index),
+        "conversation_id": conv_id,
+        "session_number": len(all_sessions) + 1,
+    }
 
 
-@app.route("/api/conversations/<int:story_id>", methods=["GET"])
-def get_conversations(story_id):
-    """Get all chapter conversations for a story (progress overview)."""
+@app.get("/api/conversations/{story_id}")
+def get_conversations(story_id: int):
     convs = db.get_all_conversations(story_id)
-    # Group by chapter for summary
-    chapters = {}
+    chapters: dict = {}
     for conv in convs:
         ci = conv["chapter_index"]
         if ci not in chapters:
@@ -458,90 +438,98 @@ def get_conversations(story_id):
                 else "not_started",
             }
         )
-    return jsonify(result)
+    return result
 
 
-@app.route("/api/conversations/<int:story_id>/<chapter_index>", methods=["GET"])
-def get_conversation(story_id, chapter_index):
-    """Get all conversation sessions for a chapter."""
-    chapter_index = int(chapter_index)
-
+@app.get("/api/conversations/{story_id}/{chapter_index}")
+def get_conversation(story_id: int, chapter_index: int):
     sessions = db.get_chapter_conversations(story_id, chapter_index)
     if not sessions:
-        return jsonify(
-            {
-                "sessions": [],
-                "latest": {
-                    "messages": [],
-                    "extracted_answers": {},
-                    "conversation_id": None,
-                },
-                "status": "not_started",
-                "chapter_info": conversation.get_chapter_info(chapter_index),
-            }
-        )
-
-    latest = sessions[-1]
-    return jsonify(
-        {
-            "sessions": [
-                {
-                    "conversation_id": s["id"],
-                    "title": s.get("title"),
-                    "messages": s["messages"],
-                    "message_count": len(s["messages"]),
-                    "answers_count": len(s["extracted_answers"]),
-                    "extracted_answers": s["extracted_answers"],
-                    "created_at": s.get("created_at", ""),
-                }
-                for s in sessions
-            ],
+        return {
+            "sessions": [],
             "latest": {
-                "messages": latest["messages"],
-                "extracted_answers": latest["extracted_answers"],
-                "conversation_id": latest["id"],
+                "messages": [],
+                "extracted_answers": {},
+                "conversation_id": None,
             },
-            "status": "in_progress",
+            "status": "not_started",
             "chapter_info": conversation.get_chapter_info(chapter_index),
         }
-    )
+
+    latest = sessions[-1]
+    return {
+        "sessions": [
+            {
+                "conversation_id": s["id"],
+                "title": s.get("title"),
+                "messages": s["messages"],
+                "message_count": len(s["messages"]),
+                "answers_count": len(s["extracted_answers"]),
+                "extracted_answers": s["extracted_answers"],
+                "created_at": s.get("created_at", ""),
+            }
+            for s in sessions
+        ],
+        "latest": {
+            "messages": latest["messages"],
+            "extracted_answers": latest["extracted_answers"],
+            "conversation_id": latest["id"],
+        },
+        "status": "in_progress",
+        "chapter_info": conversation.get_chapter_info(chapter_index),
+    }
 
 
-@app.route("/api/transcribe", methods=["POST"])
-def transcribe():
+# ---------------------------------------------------------------------------
+# Voice: transcribe & TTS
+# ---------------------------------------------------------------------------
+
+@app.post("/api/transcribe")
+async def transcribe(request: Request):
     """Transcribe an audio file to text using ElevenLabs Scribe."""
-    if "audio" not in request.files:
-        return jsonify({"error": "No audio file provided"}), 400
+    try:
+        form = await request.form()
+    except Exception:
+        raise HTTPException(status_code=400, detail="No audio file provided")
 
-    audio_file = request.files["audio"]
-    audio_data = audio_file.read()
+    audio_file = form.get("audio")
+    if audio_file is None:
+        raise HTTPException(status_code=400, detail="No audio file provided")
+
+    audio_data = await audio_file.read()
+    filename = getattr(audio_file, "filename", None) or "audio.webm"
 
     try:
-        text = tts.transcribe(audio_data, filename=audio_file.filename or "audio.webm")
-        return jsonify({"text": text})
+        text = tts.transcribe(audio_data, filename=filename)
+        return {"text": text}
     except tts.TTSError as e:
-        return jsonify({"error": str(e)}), 500
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.route("/api/tts", methods=["POST"])
-def text_to_speech():
+@app.post("/api/tts")
+async def text_to_speech(request: Request):
     """Convert text to speech via ElevenLabs. Returns MP3 audio."""
-    data = request.json
-    text = (data.get("text") or "").strip() if data else ""
-    if not text:
-        return jsonify({"error": "text is required"}), 400
+    content_type = request.headers.get("content-type", "")
+    if content_type and "application/json" not in content_type:
+        raise HTTPException(status_code=415, detail="Content-Type must be application/json")
 
-    voice_id = data.get("voice_id") if data else None
+    data = await _parse_json(request)
+    text = (data.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text is required")
+
+    voice_id = data.get("voice_id")
 
     try:
         audio_bytes = tts.synthesize(text, voice_id=voice_id)
-        return Response(audio_bytes, mimetype="audio/mpeg")
+        return Response(content=audio_bytes, media_type="audio/mpeg")
     except tts.TTSError as e:
-        return jsonify({"error": str(e)}), 500
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 
-# --- Share / Export endpoints ---
-
+# ---------------------------------------------------------------------------
+# Share / Export endpoints
+# ---------------------------------------------------------------------------
 
 def _collect_conversations(story_id: int) -> list[dict]:
     """Return all conversations for a story, enriched with chapter title."""
@@ -558,61 +546,61 @@ def _collect_conversations(story_id: int) -> list[dict]:
     return result
 
 
-@app.route("/api/stories/<int:story_id>/share/summary", methods=["GET"])
-def get_share_summary(story_id):
+@app.get("/api/stories/{story_id}/share/summary")
+def get_share_summary(story_id: int):
     """Return AI-generated social summary for a story."""
     story = db.get_story(story_id)
     if not story:
-        return jsonify({"error": "Story not found"}), 404
+        raise HTTPException(status_code=404, detail="Story not found")
     convs = _collect_conversations(story_id)
     if not convs:
-        return jsonify({"error": "No content to summarize"}), 400
+        raise HTTPException(status_code=400, detail="No content to summarize")
     person_name = story.get("person_name") or "Unknown"
     summary = share_module.generate_summary(convs, person_name)
-    return jsonify({"summary": summary})
+    return {"summary": summary}
 
 
-@app.route("/api/stories/<int:story_id>/share/audiobook", methods=["POST"])
-def download_audiobook(story_id):
+@app.post("/api/stories/{story_id}/share/audiobook")
+async def download_audiobook(story_id: int, request: Request):
     """Generate and return a full MP3 audiobook of the story."""
     story = db.get_story(story_id)
     if not story:
-        return jsonify({"error": "Story not found"}), 404
+        raise HTTPException(status_code=404, detail="Story not found")
     convs = _collect_conversations(story_id)
     if not convs:
-        return jsonify({"error": "No content to narrate"}), 400
+        raise HTTPException(status_code=400, detail="No content to narrate")
 
     person_name = story.get("person_name") or "Unknown"
-    data = request.json or {}
+    data = await _parse_json(request)
     voice_id = data.get("voice_id") or None
 
     try:
         mp3_bytes = share_module.generate_audiobook(convs, person_name, voice_id=voice_id)
     except tts.TTSError as e:
-        return jsonify({"error": str(e)}), 500
+        return JSONResponse({"error": str(e)}, status_code=500)
 
     safe_name = person_name.replace(" ", "_")
     return Response(
-        mp3_bytes,
-        mimetype="audio/mpeg",
+        content=mp3_bytes,
+        media_type="audio/mpeg",
         headers={
             "Content-Disposition": f'attachment; filename="{safe_name}_Story.mp3"'
         },
     )
 
 
-@app.route("/api/stories/<int:story_id>/share/reel", methods=["POST"])
-def download_reel(story_id):
+@app.post("/api/stories/{story_id}/share/reel")
+async def download_reel(story_id: int, request: Request):
     """Generate and return a 9:16 MP4 reel for Instagram/YouTube Shorts."""
     story = db.get_story(story_id)
     if not story:
-        return jsonify({"error": "Story not found"}), 404
+        raise HTTPException(status_code=404, detail="Story not found")
     convs = _collect_conversations(story_id)
     if not convs:
-        return jsonify({"error": "No content to share"}), 400
+        raise HTTPException(status_code=400, detail="No content to share")
 
     person_name = story.get("person_name") or "Unknown"
-    data = request.json or {}
+    data = await _parse_json(request)
     voice_id = data.get("voice_id") or None
     summary = (
         data.get("summary") or share_module.generate_summary(convs, person_name)
@@ -625,12 +613,12 @@ def download_reel(story_id):
         video_bytes = share_module.generate_reel(summary, audio_bytes, person_name)
     except (tts.TTSError, Exception) as e:
         logger.error("Reel generation failed: %s", e)
-        return jsonify({"error": str(e)}), 500
+        return JSONResponse({"error": str(e)}, status_code=500)
 
     safe_name = person_name.replace(" ", "_")
     return Response(
-        video_bytes,
-        mimetype="video/mp4",
+        content=video_bytes,
+        media_type="video/mp4",
         headers={
             "Content-Disposition": f'attachment; filename="{safe_name}_Reel.mp4"'
         },
@@ -638,4 +626,6 @@ def download_reel(story_id):
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5050)
+    import uvicorn
+
+    uvicorn.run("server:app", host="0.0.0.0", port=5050, reload=True)
