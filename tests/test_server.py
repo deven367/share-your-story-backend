@@ -1,6 +1,6 @@
-"""Tests for the Flask API endpoints defined in server.py."""
+"""Tests for the FastAPI endpoints defined in server.py."""
 
-import json
+from io import BytesIO
 from unittest.mock import patch
 
 import storyteller.db as db
@@ -10,43 +10,43 @@ class TestPersonEndpoints:
     def test_create_person(self, client):
         resp = client.post("/api/persons", json={"name": "Alice", "age_group": "Adult (30-49)"})
         assert resp.status_code == 200
-        data = resp.get_json()
+        data = resp.json()
         assert "person_id" in data
         assert "story_id" in data
 
     def test_create_person_missing_name(self, client):
         resp = client.post("/api/persons", json={"name": "", "age_group": "Adult (30-49)"})
         assert resp.status_code == 400
-        assert "error" in resp.get_json()
+        assert "error" in resp.json()
 
     def test_get_persons(self, client):
         client.post("/api/persons", json={"name": "Bob", "age_group": "Senior (65+)"})
         resp = client.get("/api/persons")
         assert resp.status_code == 200
-        persons = resp.get_json()
+        persons = resp.json()
         assert any(p["name"] == "Bob" for p in persons)
 
     def test_update_person(self, client):
         create_resp = client.post("/api/persons", json={"name": "Carl", "age_group": "Teenager (13-19)"})
-        person_id = create_resp.get_json()["person_id"]
+        person_id = create_resp.json()["person_id"]
         resp = client.put(f"/api/persons/{person_id}", json={"name": "Carlos"})
         assert resp.status_code == 200
 
-        persons = client.get("/api/persons").get_json()
+        persons = client.get("/api/persons").json()
         assert any(p["name"] == "Carlos" for p in persons)
 
 
 class TestStoryEndpoints:
     def _create_person(self, client):
         resp = client.post("/api/persons", json={"name": "Tester", "age_group": "Adult (30-49)"})
-        data = resp.get_json()
+        data = resp.json()
         return data["person_id"], data["story_id"]
 
     def test_get_all_stories(self, client):
         self._create_person(client)
         resp = client.get("/api/stories")
         assert resp.status_code == 200
-        stories = resp.get_json()
+        stories = resp.json()
         assert isinstance(stories, list)
         assert len(stories) >= 1
 
@@ -54,7 +54,7 @@ class TestStoryEndpoints:
         _, story_id = self._create_person(client)
         resp = client.get(f"/api/stories/{story_id}")
         assert resp.status_code == 200
-        story = resp.get_json()
+        story = resp.json()
         assert story["id"] == story_id
 
     def test_get_nonexistent_story(self, client):
@@ -65,7 +65,7 @@ class TestStoryEndpoints:
         _, story_id = self._create_person(client)
         resp = client.put(f"/api/stories/{story_id}", json={"title": "Updated", "content": "New content"})
         assert resp.status_code == 200
-        story = client.get(f"/api/stories/{story_id}").get_json()
+        story = client.get(f"/api/stories/{story_id}").json()
         assert story["title"] == "Updated"
         assert story["content"] == "New content"
 
@@ -78,7 +78,7 @@ class TestStoryEndpoints:
         _, story_id = self._create_person(client)
         resp = client.delete(f"/api/stories/{story_id}")
         assert resp.status_code == 200
-        assert resp.get_json()["status"] == "ok"
+        assert resp.json()["status"] == "ok"
         assert client.get(f"/api/stories/{story_id}").status_code == 404
 
     def test_delete_story_cascades_to_conversations(self, client):
@@ -97,7 +97,7 @@ class TestStoryEndpoints:
 class TestResponseEndpoints:
     def _create_person_and_story(self, client):
         resp = client.post("/api/persons", json={"name": "Respondent", "age_group": "Adult (30-49)"})
-        return resp.get_json()["story_id"]
+        return resp.json()["story_id"]
 
     def test_save_and_get_responses(self, client):
         story_id = self._create_person_and_story(client)
@@ -108,7 +108,7 @@ class TestResponseEndpoints:
         })
         resp = client.get(f"/api/responses/{story_id}")
         assert resp.status_code == 200
-        responses = resp.get_json()
+        responses = resp.json()
         assert len(responses) == 1
         assert responses[0]["question"] == "What happened?"
 
@@ -132,27 +132,27 @@ class TestResponseEndpoints:
             "question": "Color?",
             "answer": "Red",
         })
-        responses = client.get(f"/api/responses/{story_id}").get_json()
+        responses = client.get(f"/api/responses/{story_id}").json()
         color_answers = [r for r in responses if r["question"] == "Color?"]
         assert len(color_answers) == 1
         assert color_answers[0]["answer"] == "Red"
 
 
 # ---------------------------------------------------------------------------
-# New: conversation session endpoints
+# Conversation session endpoints
 # ---------------------------------------------------------------------------
 
 class TestConversationEndpoints:
     def _setup(self, client):
         resp = client.post("/api/persons", json={"name": "ConvTester", "age_group": "Adult (30-49)"})
-        data = resp.get_json()
+        data = resp.json()
         return data["story_id"]
 
     def test_get_conversation_for_empty_chapter(self, client):
         story_id = self._setup(client)
         resp = client.get(f"/api/conversations/{story_id}/0")
         assert resp.status_code == 200
-        data = resp.get_json()
+        data = resp.json()
         assert data["status"] == "not_started"
         assert data["sessions"] == []
         assert data["latest"]["messages"] == []
@@ -163,7 +163,7 @@ class TestConversationEndpoints:
         cid = db.create_conversation(story_id, 0, messages=[{"role": "assistant", "content": "Hi"}])
         resp = client.get(f"/api/conversations/{story_id}/0")
         assert resp.status_code == 200
-        data = resp.get_json()
+        data = resp.json()
         assert data["status"] == "in_progress"
         assert len(data["sessions"]) == 1
         assert data["latest"]["conversation_id"] == cid
@@ -172,7 +172,7 @@ class TestConversationEndpoints:
         story_id = self._setup(client)
         db.create_conversation(story_id, 0)
         cid2 = db.create_conversation(story_id, 0)
-        data = client.get(f"/api/conversations/{story_id}/0").get_json()
+        data = client.get(f"/api/conversations/{story_id}/0").json()
         assert data["latest"]["conversation_id"] == cid2
 
     def test_rename_conversation(self, client):
@@ -202,32 +202,32 @@ class TestConversationEndpoints:
         db.create_conversation(story_id, 1)
         resp = client.get(f"/api/conversations/{story_id}")
         assert resp.status_code == 200
-        result = resp.get_json()
+        result = resp.json()
         chapter_indices = [item["chapter_index"] for item in result]
         assert 0 in chapter_indices
         assert 1 in chapter_indices
 
 
 # ---------------------------------------------------------------------------
-# New: custom chapter endpoints
+# Custom chapter endpoints
 # ---------------------------------------------------------------------------
 
 class TestCustomChapterEndpoints:
     def _setup(self, client):
         resp = client.post("/api/persons", json={"name": "ChapterTester", "age_group": "Adult (30-49)"})
-        return resp.get_json()["story_id"]
+        return resp.json()["story_id"]
 
     def test_get_custom_chapters_empty(self, client):
         story_id = self._setup(client)
         resp = client.get(f"/api/stories/{story_id}/custom-chapters")
         assert resp.status_code == 200
-        assert resp.get_json() == []
+        assert resp.json() == []
 
     def test_create_custom_chapter(self, client):
         story_id = self._setup(client)
         resp = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "My Chapter"})
         assert resp.status_code == 200
-        chapter = resp.get_json()
+        chapter = resp.json()
         assert chapter["title"] == "My Chapter"
         assert chapter["story_id"] == story_id
 
@@ -235,48 +235,48 @@ class TestCustomChapterEndpoints:
         story_id = self._setup(client)
         resp = client.post(f"/api/stories/{story_id}/custom-chapters", json={})
         assert resp.status_code == 200
-        assert resp.get_json()["title"] == "New Chapter"
+        assert resp.json()["title"] == "New Chapter"
 
     def test_get_custom_chapters_lists_all(self, client):
         story_id = self._setup(client)
         client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "Alpha"})
         client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "Beta"})
         resp = client.get(f"/api/stories/{story_id}/custom-chapters")
-        titles = [c["title"] for c in resp.get_json()]
+        titles = [c["title"] for c in resp.json()]
         assert titles == ["Alpha", "Beta"]
 
     def test_update_custom_chapter(self, client):
         story_id = self._setup(client)
-        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "Old"}).get_json()
+        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "Old"}).json()
         resp = client.put(f"/api/custom-chapters/{chapter['id']}", json={"title": "New"})
         assert resp.status_code == 200
-        chapters = client.get(f"/api/stories/{story_id}/custom-chapters").get_json()
+        chapters = client.get(f"/api/stories/{story_id}/custom-chapters").json()
         assert chapters[0]["title"] == "New"
 
     def test_update_custom_chapter_missing_title(self, client):
         story_id = self._setup(client)
-        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "A"}).get_json()
+        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "A"}).json()
         resp = client.put(f"/api/custom-chapters/{chapter['id']}", json={"title": ""})
         assert resp.status_code == 400
 
     def test_delete_custom_chapter(self, client):
         story_id = self._setup(client)
-        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "ToDelete"}).get_json()
+        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "ToDelete"}).json()
         resp = client.delete(f"/api/custom-chapters/{chapter['id']}")
         assert resp.status_code == 200
-        chapters = client.get(f"/api/stories/{story_id}/custom-chapters").get_json()
+        chapters = client.get(f"/api/stories/{story_id}/custom-chapters").json()
         assert chapters == []
 
     def test_delete_custom_chapter_cascades_to_conversations(self, client):
         story_id = self._setup(client)
-        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "C"}).get_json()
+        chapter = client.post(f"/api/stories/{story_id}/custom-chapters", json={"title": "C"}).json()
         cid = db.create_conversation(story_id, -1, custom_chapter_id=chapter["id"])
         client.delete(f"/api/custom-chapters/{chapter['id']}")
         assert db.get_conversation_by_id(cid) is None
 
 
 # ---------------------------------------------------------------------------
-# New: TTS and transcribe endpoints
+# TTS and transcribe endpoints
 # ---------------------------------------------------------------------------
 
 class TestTTSEndpoint:
@@ -284,8 +284,8 @@ class TestTTSEndpoint:
         with patch("storyteller.tts.synthesize", return_value=b"\xff\xfb\x90mp3-data") as mock_synth:
             resp = client.post("/api/tts", json={"text": "Hello world"})
         assert resp.status_code == 200
-        assert resp.content_type == "audio/mpeg"
-        assert resp.data == b"\xff\xfb\x90mp3-data"
+        assert "audio/mpeg" in resp.headers["content-type"]
+        assert resp.content == b"\xff\xfb\x90mp3-data"
         mock_synth.assert_called_once_with("Hello world", voice_id=None)
 
     def test_tts_passes_voice_id(self, client):
@@ -296,14 +296,14 @@ class TestTTSEndpoint:
     def test_tts_missing_text_returns_400(self, client):
         resp = client.post("/api/tts", json={})
         assert resp.status_code == 400
-        assert "error" in resp.get_json()
+        assert "error" in resp.json()
 
     def test_tts_empty_text_returns_400(self, client):
         resp = client.post("/api/tts", json={"text": "   "})
         assert resp.status_code == 400
 
     def test_tts_non_json_content_type_returns_415(self, client):
-        resp = client.post("/api/tts", data="not json", content_type="text/plain")
+        resp = client.post("/api/tts", content=b"not json", headers={"Content-Type": "text/plain"})
         assert resp.status_code == 415
 
     def test_tts_empty_body_returns_400(self, client):
@@ -315,36 +315,31 @@ class TestTTSEndpoint:
         with patch("storyteller.tts.synthesize", side_effect=TTSError("API down")):
             resp = client.post("/api/tts", json={"text": "Hello"})
         assert resp.status_code == 500
-        assert "error" in resp.get_json()
+        assert "error" in resp.json()
 
 
 class TestTranscribeEndpoint:
     def test_transcribe_returns_text(self, client):
-        from io import BytesIO
         with patch("storyteller.tts.transcribe", return_value="Hello world") as mock_t:
             resp = client.post(
                 "/api/transcribe",
-                data={"audio": (BytesIO(b"fake-audio"), "recording.webm")},
-                content_type="multipart/form-data",
+                files={"audio": ("recording.webm", BytesIO(b"fake-audio"), "application/octet-stream")},
             )
         assert resp.status_code == 200
-        assert resp.get_json()["text"] == "Hello world"
+        assert resp.json()["text"] == "Hello world"
         mock_t.assert_called_once()
 
     def test_transcribe_missing_audio_returns_400(self, client):
-        resp = client.post("/api/transcribe", data={}, content_type="multipart/form-data")
+        resp = client.post("/api/transcribe", data={})
         assert resp.status_code == 400
-        assert "error" in resp.get_json()
+        assert "error" in resp.json()
 
     def test_transcribe_error_returns_500(self, client):
-        from io import BytesIO
         from storyteller.tts import TTSError
         with patch("storyteller.tts.transcribe", side_effect=TTSError("STT failed")):
             resp = client.post(
                 "/api/transcribe",
-                data={"audio": (BytesIO(b"audio"), "audio.webm")},
-                content_type="multipart/form-data",
+                files={"audio": ("audio.webm", BytesIO(b"audio"), "application/octet-stream")},
             )
         assert resp.status_code == 500
-        assert "error" in resp.get_json()
-
+        assert "error" in resp.json()
